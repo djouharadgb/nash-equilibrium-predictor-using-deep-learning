@@ -1,0 +1,7 @@
+numpy
+scipy
+nashpy
+torch
+matplotlib
+pandas
+jupyter
