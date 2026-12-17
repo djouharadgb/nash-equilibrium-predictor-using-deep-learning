@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.venv/
+
+# trained weights (large, can be re-created with notebooks/02_training.ipynb)
+models/*.pt
+
+# old generated data (Part II now uses dataset/*.npz from Part I)
+data/

@@ -1,0 +1,12 @@
+model,split,acc@0.01,acc@0.05,acc@0.1
+uniform,test,0.0,0.001,0.0054
+uniform,test_unseen_sizes,0.0,0.0,0.008
+equiv_combined,test,0.205,0.7248,0.9284
+equiv_combined,test_unseen_sizes,0.0155,0.2955,0.7585
+equiv_regret_small,test,0.3384,0.8952,0.9886
+equiv_regret_small,test_unseen_sizes,0.0545,0.5375,0.938
+equiv_distance,test,0.092,0.537,0.8292
+equiv_distance,test_unseen_sizes,0.008,0.166,0.6215
+equiv_regret,test,0.6308,0.9798,0.999
+equiv_regret,test_unseen_sizes,0.1945,0.8475,0.9875
+mlp_regret,test,0.0028,0.0788,0.2852
