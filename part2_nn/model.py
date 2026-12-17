@@ -12,8 +12,8 @@ Two models that take a game (A, B) and output mixed strategies (x, y).
        h_ij itself, the mean of its row, the mean of its column, the global mean.
 
 2. FlatMLP (baseline)
-   - Pads every game to 6x6, flattens (72 numbers), plain MLP.
-   - Does not know the symmetry and CANNOT handle sizes > 6.
+   - Pads every game to 8x8, flattens (128 numbers), plain MLP.
+   - Does not know the symmetry and CANNOT handle sizes > 8.
 
 Both are called as:  x, y = model(G, row_mask, col_mask)
     G (Bt, M, N, 2), row_mask (Bt, M), col_mask (Bt, N)  -> see dataset.py
@@ -88,9 +88,9 @@ class EquivariantNashNet(nn.Module):
 
 
 class FlatMLP(nn.Module):
-    """Baseline: needs games padded to exactly (max_m, max_n) -> make_loaders(pad_to=(6, 6))."""
+    """Baseline: needs games padded to exactly (max_m, max_n) -> make_loaders(pad_to=(8, 8))."""
 
-    def __init__(self, max_m=6, max_n=6, hidden=256, n_layers=3):
+    def __init__(self, max_m=8, max_n=8, hidden=256, n_layers=3):
         super().__init__()
         self.max_m, self.max_n = max_m, max_n
         d_in = max_m * max_n * 2 + max_m + max_n   # payoffs + which actions exist

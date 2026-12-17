@@ -1,143 +1,132 @@
 """
 part2_nn/dataset.py
 -------------------
-Bridge between the .pkl files (generate_dataset.py) and PyTorch.
+Loads the Part I dataset (dataset/*.npz) for PyTorch.
 
-Problem: games do NOT all have the same size (2x3, 6x6, ...) and do not all
-have the same number of equilibria (1, 3, 7, ...). To put them in the same
-batch we PAD with zeros up to the largest size in the batch, and keep MASKS
-saying what is real.
+Each .npz file (made by Part I) contains, for N games:
+    A, B          (N, 12, 12)  payoffs, zero-padded to 12x12, values in [0, 1]
+    x, y          (N, 12)      ONE Nash equilibrium per game (zero-padded)
+    m, n          (N,)         true size of each game
+    family        (N,)         "random", "zero_sum", "planted", "covariant_neg", "classic"
+    regret        (N,)         regret of (x, y), ~1e-16 -> labels are exact
+    has_pure      (N,)         True if the game has a pure equilibrium
+    n_equilibria  (N,)         number of equilibria, -1 = not enumerated
 
-A batch (dictionary returned by collate_games) contains:
+Splits: train (sizes 2..8), val, test (same sizes), test_unseen_sizes (9..12 and
+rectangular sizes like 3x10, never seen in training).
+
+Games do not all have the same size, so in a batch we pad up to the largest
+game of the batch and keep MASKS saying what is real. A batch contains:
     G        (Bt, M, N, 2)  each cell = (a_ij, b_ij), zeros in the padding
-    row_mask (Bt, M)        True = real row (action of the row player)
+    row_mask (Bt, M)        True = real row
     col_mask (Bt, N)        True = real column
-    eq_x     (Bt, K, M)     the K equilibria of each game (row side), padded
-    eq_y     (Bt, K, N)     same for the column player
-    eq_mask  (Bt, K)        True = real equilibrium (games have different K)
-    sizes    (Bt, 2)        the true (m, n) of each game
+    eq_x     (Bt, 1, M)     the labelled equilibrium (K = 1 here)
+    eq_y     (Bt, 1, N)
+    eq_mask  (Bt, 1)        always True (kept so losses.py works unchanged)
+    sizes    (Bt, 2)        true (m, n)
+    family   (Bt,)          index in FAMILIES
 """
-import pickle
 from functools import partial
 
 import numpy as np
 import torch
 from torch.utils.data import Dataset, DataLoader
 
+FAMILIES = ["random", "zero_sum", "planted", "covariant_neg", "classic"]
+SPLITS = ["train", "val", "test", "test_unseen_sizes"]
+
 
 class GameDataset(Dataset):
-    """Loads a .pkl file and returns one game at a time as tensors.
+    """One game at a time, cropped to its true size m x n.
 
-    augment=True applies two transformations that do NOT change the problem
-    (useful mainly for the flat MLP baseline, which does not know the symmetry):
-      - random permutation of rows and of columns (equilibria permuted the same way)
-      - swapping the two players: game (B^T, A^T) has equilibria (y, x)
+    augment=True (train only) applies transformations that do NOT change the
+    problem, useful mainly for the flat MLP baseline:
+      - random permutation of rows and columns (equilibrium permuted the same way)
+      - swapping the players: game (B^T, A^T) has equilibrium (y, x)
     """
 
-    def __init__(self, path_or_list, augment=False, max_equilibria=None):
-        if isinstance(path_or_list, str):
-            with open(path_or_list, "rb") as f:
-                self.data = pickle.load(f)
-        else:
-            self.data = path_or_list
+    def __init__(self, path, augment=False):
+        d = np.load(path, allow_pickle=False)
+        self.A, self.B = d["A"], d["B"]
+        self.x, self.y = d["x"], d["y"]
+        self.m, self.n = d["m"].astype(int), d["n"].astype(int)
+        self.family = np.array([FAMILIES.index(f) if f in FAMILIES else -1
+                                for f in d["family"]])
+        self.n_equilibria = d["n_equilibria"]
         self.augment = augment
-        self.max_equilibria = max_equilibria  # optional cap to save memory
 
     def __len__(self):
-        return len(self.data)
+        return len(self.m)
 
-    def __getitem__(self, idx):
-        d = self.data[idx]
-        A, B = d["A"], d["B"]
-        eqs = d["equilibria"]
-        if self.max_equilibria is not None:
-            eqs = eqs[: self.max_equilibria]
-        X = np.stack([x for x, _ in eqs])  # (K, m)
-        Y = np.stack([y for _, y in eqs])  # (K, n)
-
+    def __getitem__(self, i):
+        m, n = self.m[i], self.n[i]
+        A, B = self.A[i, :m, :n], self.B[i, :m, :n]
+        x, y = self.x[i, :m], self.y[i, :n]
         if self.augment:
-            m, n = A.shape
             pr, pc = np.random.permutation(m), np.random.permutation(n)
-            A, B, X, Y = A[pr][:, pc], B[pr][:, pc], X[:, pr], Y[:, pc]
+            A, B, x, y = A[pr][:, pc], B[pr][:, pc], x[pr], y[pc]
             if np.random.rand() < 0.5:  # swap roles of the players
-                A, B, X, Y = B.T, A.T, Y, X
-
-        G = np.stack([A, B], axis=-1)  # (m, n, 2)
+                A, B, x, y = B.T, A.T, y, x
         return {
-            "G": torch.tensor(G, dtype=torch.float32),
-            "eq_x": torch.tensor(X, dtype=torch.float32),
-            "eq_y": torch.tensor(Y, dtype=torch.float32),
+            "G": torch.tensor(np.stack([A, B], -1), dtype=torch.float32),
+            "eq_x": torch.tensor(x, dtype=torch.float32)[None],  # (1, m)
+            "eq_y": torch.tensor(y, dtype=torch.float32)[None],  # (1, n)
+            "family": int(self.family[i]),
         }
 
 
 def collate_games(batch, pad_to=None):
-    """Groups several games of different sizes into one padded batch.
-
-    pad_to=(M, N) forces a fixed size (needed for the flat MLP baseline);
-    otherwise we pad to the largest game of the batch.
-    """
+    """Groups games of different sizes into one padded batch.
+    pad_to=(M, N) forces a fixed size (needed for the flat MLP baseline)."""
     Bt = len(batch)
     ms = [b["G"].shape[0] for b in batch]
     ns = [b["G"].shape[1] for b in batch]
-    ks = [b["eq_x"].shape[0] for b in batch]
     M, N = (max(ms), max(ns)) if pad_to is None else pad_to
-    K = max(ks)
 
     G = torch.zeros(Bt, M, N, 2)
     row_mask = torch.zeros(Bt, M, dtype=torch.bool)
     col_mask = torch.zeros(Bt, N, dtype=torch.bool)
-    eq_x = torch.zeros(Bt, K, M)
-    eq_y = torch.zeros(Bt, K, N)
-    eq_mask = torch.zeros(Bt, K, dtype=torch.bool)
-
+    eq_x = torch.zeros(Bt, 1, M)
+    eq_y = torch.zeros(Bt, 1, N)
     for i, b in enumerate(batch):
-        m, n, k = ms[i], ns[i], ks[i]
+        m, n = ms[i], ns[i]
         G[i, :m, :n] = b["G"]
         row_mask[i, :m] = True
         col_mask[i, :n] = True
-        eq_x[i, :k, :m] = b["eq_x"]
-        eq_y[i, :k, :n] = b["eq_y"]
-        eq_mask[i, :k] = True
-
+        eq_x[i, :, :m] = b["eq_x"]
+        eq_y[i, :, :n] = b["eq_y"]
     return {
         "G": G, "row_mask": row_mask, "col_mask": col_mask,
-        "eq_x": eq_x, "eq_y": eq_y, "eq_mask": eq_mask,
+        "eq_x": eq_x, "eq_y": eq_y, "eq_mask": torch.ones(Bt, 1, dtype=torch.bool),
         "sizes": torch.tensor(list(zip(ms, ns))),
+        "family": torch.tensor([b["family"] for b in batch]),
     }
 
 
 def to_device(batch, device):
-    """Moves every tensor of the batch to the GPU (or CPU).
-    non_blocking=True overlaps the copy with computation when pin_memory=True."""
+    """Moves every tensor of the batch to the GPU (or CPU)."""
     return {k: v.to(device, non_blocking=True) for k, v in batch.items()}
 
 
-def make_loaders(data_dir="data", batch_size=128, augment=False, pad_to=None,
+def make_loaders(data_dir="dataset", batch_size=256, augment=False, pad_to=None,
                  num_workers=0, pin_memory=None):
-    """Creates the DataLoaders for every split in one line.
+    """DataLoaders for train / val / test / test_unseen_sizes in one line.
 
-    pad_to=(6, 6) for the flat MLP baseline (test_large is then skipped,
-    the MLP cannot handle 7x7/8x8).
-    num_workers: 0 is safest on Windows/Jupyter; 2-4 is faster on Linux.
-    pin_memory: defaults to True when a GPU is available (faster CPU->GPU copy).
+    pad_to=(8, 8) for the flat MLP baseline (test_unseen_sizes is then skipped:
+    the MLP cannot handle games bigger than 8x8).
     """
     if pin_memory is None:
         pin_memory = torch.cuda.is_available()
-
-    # partial (not a lambda) so it can be pickled by worker processes on Windows
     collate = partial(collate_games, pad_to=pad_to)
-
     loaders = {}
-    for split in ["train", "val", "test", "test_large", "classic"]:
-        if pad_to is not None and split == "test_large":
+    for split in SPLITS:
+        if pad_to is not None and split == "test_unseen_sizes":
             continue
         try:
-            ds = GameDataset(f"{data_dir}/{split}.pkl",
-                             augment=(augment and split == "train"))
+            ds = GameDataset(f"{data_dir}/{split}.npz", augment=(augment and split == "train"))
         except FileNotFoundError:
             continue
-        loaders[split] = DataLoader(
-            ds, batch_size=batch_size, shuffle=(split == "train"),
-            collate_fn=collate, num_workers=num_workers, pin_memory=pin_memory,
-        )
+        loaders[split] = DataLoader(ds, batch_size=batch_size, shuffle=(split == "train"),
+                                    collate_fn=collate, num_workers=num_workers,
+                                    pin_memory=pin_memory)
     return loaders
